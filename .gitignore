@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules/
+npm-debug.log*
+firmware/.pio/
+__pycache__/
+# Rascunho do artigo (Overleaf), fora do repositorio
+docs/COTB2027-overleaf.zip

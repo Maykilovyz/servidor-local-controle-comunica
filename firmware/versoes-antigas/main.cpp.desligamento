@@ -1,0 +1,109 @@
+#include <Arduino.h>
+#include "esp_sleep.h"
+#include "driver/gpio.h"
+
+const int PIN_X = 0;
+const int PIN_Y = 1;
+const int PIN_SW = 4;
+const int PIN_VCC_JOY = 5;
+
+const int ADC_MAX = 4095;
+const int ZONA_MORTA = 150;
+const unsigned long INTERVALO_ENVIO_MS = 20;
+
+// Desligamento automatico (deep sleep) para poupar a bateria.
+// Acorda apertando o botao do joystick (SW).
+const unsigned long TEMPO_INATIVO_MS = 5UL * 60UL * 1000UL;  // 5 minutos parado
+const unsigned long SEGURAR_PARA_DESLIGAR_MS = 5000;         // segurar o SW 5 s desliga na hora
+
+int centroX = ADC_MAX / 2;
+int centroY = ADC_MAX / 2;
+
+unsigned long ultimaAtividade = 0;
+unsigned long swApertadoDesde = 0;
+
+void calibrarCentro() {
+  const int amostras = 32;
+  long somaX = 0;
+  long somaY = 0;
+  for (int i = 0; i < amostras; i++) {
+    somaX += analogRead(PIN_X);
+    somaY += analogRead(PIN_Y);
+    delay(5);
+  }
+  centroX = somaX / amostras;
+  centroY = somaY / amostras;
+}
+
+int mapearEixo(int leituraAdc, int centro) {
+  int desvio = leituraAdc - centro;
+  if (abs(desvio) < ZONA_MORTA) return 0;
+  int alcance = min(centro, ADC_MAX - centro);
+  if (alcance <= ZONA_MORTA) return 0;
+  desvio = constrain(desvio, -alcance, alcance);
+  return map(desvio, -alcance, alcance, -1000, 1000);
+}
+
+void esperarSoltarSw() {
+  while (digitalRead(PIN_SW) == LOW) delay(10);
+  delay(50);
+}
+
+void dormir() {
+  // Avisa o servidor do site que o controle vai desligar.
+  Serial.println("Z");
+  Serial.flush();
+  delay(50);
+
+  // Se dormir com o SW apertado, acorda na hora.
+  esperarSoltarSw();
+
+  // Desliga a alimentacao do joystick e mantem assim durante o sono.
+  digitalWrite(PIN_VCC_JOY, LOW);
+  gpio_hold_en((gpio_num_t)PIN_VCC_JOY);
+  gpio_deep_sleep_hold_en();
+
+  // SW fecha com o GND: pull-up ligado e acorda com nivel baixo.
+  gpio_set_direction((gpio_num_t)PIN_SW, GPIO_MODE_INPUT);
+  gpio_pullup_en((gpio_num_t)PIN_SW);
+  gpio_pulldown_dis((gpio_num_t)PIN_SW);
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_SW, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_deep_sleep_start();
+}
+
+void setup() {
+  // Ao acordar do sono, libera o pino de alimentacao do joystick.
+  gpio_hold_dis((gpio_num_t)PIN_VCC_JOY);
+  gpio_deep_sleep_hold_dis();
+
+  Serial.begin(115200);
+  pinMode(PIN_SW, INPUT_PULLUP);
+  pinMode(PIN_VCC_JOY, OUTPUT);
+  digitalWrite(PIN_VCC_JOY, HIGH);
+  esperarSoltarSw();
+  delay(100);
+  analogReadResolution(12);
+  calibrarCentro();
+  ultimaAtividade = millis();
+}
+
+void loop() {
+  static unsigned long ultimoEnvio = 0;
+  unsigned long agora = millis();
+  if (agora - ultimoEnvio >= INTERVALO_ENVIO_MS) {
+    ultimoEnvio = agora;
+    int x = mapearEixo(analogRead(PIN_X), centroX);
+    int y = mapearEixo(analogRead(PIN_Y), centroY);
+    int sw = digitalRead(PIN_SW) == LOW ? 1 : 0;
+    Serial.printf("J,%d,%d,%d\n", x, y, sw);
+
+    if (x != 0 || y != 0 || sw) ultimaAtividade = agora;
+    if (sw) {
+      if (swApertadoDesde == 0) swApertadoDesde = agora;
+      else if (agora - swApertadoDesde >= SEGURAR_PARA_DESLIGAR_MS) dormir();
+    } else {
+      swApertadoDesde = 0;
+    }
+    if (agora - ultimaAtividade >= TEMPO_INATIVO_MS) dormir();
+  }
+}
